@@ -69,6 +69,10 @@ export interface ProbeTarget {
   api?: string
   /** Key typed into the form and not yet stored, when there is one. */
   apiKey?: string
+  /** Explicit endpoint discovery for a built-in provider that supports it. */
+  source?: 'catalog' | 'endpoint'
+  /** Installed endpoint used to distinguish Fireworks' live catalog from an overridden gateway. */
+  defaultBaseURL?: string
 }
 
 /** Props of {@link ModelListEditor}. */
@@ -154,6 +158,8 @@ function adopt(candidate: LlmDiscoveredModel): ModelDraft {
     ...candidate.contextWindow === undefined ? {} : { contextWindow: candidate.contextWindow },
     ...candidate.maxTokens === undefined ? {} : { maxTokens: candidate.maxTokens },
     ...candidate.inputModalities === undefined ? {} : { input: [...candidate.inputModalities] },
+    ...candidate.api === undefined ? {} : { api: candidate.api },
+    ...candidate.baseURL === undefined ? {} : { baseURL: candidate.baseURL },
   }
 }
 
@@ -298,6 +304,7 @@ export function ModelListEditor(props: ModelListEditorProps): ReactNode {
         ...probe.baseURL === undefined || probe.baseURL.length === 0 ? {} : { baseURL: probe.baseURL },
         ...probe.api === undefined ? {} : { api: probe.api },
         ...probe.apiKey === undefined ? {} : { apiKey: probe.apiKey },
+        ...probe.source === undefined ? {} : { source: probe.source },
       })
       if (answer.kind === 'refused') {
         setFailure(answer.message)
@@ -391,6 +398,12 @@ export function ModelListEditor(props: ModelListEditorProps): ReactNode {
   // A route the adapter already describes answers without an endpoint; only a
   // draft with neither has nothing to ask about.
   const askable = probe.provider !== undefined || (probe.baseURL !== undefined && probe.baseURL.length > 0)
+  const liveFireworks = probe.provider === 'fireworks' && probe.source === 'endpoint'
+    && probe.defaultBaseURL !== undefined && (probe.baseURL ?? probe.defaultBaseURL) === probe.defaultBaseURL
+  let fetchHint: string | undefined
+  if (props.probeBlocked !== undefined) fetchHint = t(props.probeBlocked)
+  else if (!askable) fetchHint = t('fetchNeedsBaseUrl')
+  else if (liveFireworks) fetchHint = t('fetchLiveModels')
   return (
     <FoldSection
       title={t('models')}
@@ -417,9 +430,7 @@ export function ModelListEditor(props: ModelListEditorProps): ReactNode {
           variant="outline"
           size="sm"
           disabled={disabled || busy || !askable || props.probeBlocked !== undefined}
-          title={props.probeBlocked !== undefined
-            ? t(props.probeBlocked)
-            : askable ? undefined : t('fetchNeedsBaseUrl')}
+          title={fetchHint}
           onClick={onFetch}
         >
           {busy ? t('fetching') : t('fetchModels')}
@@ -427,6 +438,7 @@ export function ModelListEditor(props: ModelListEditorProps): ReactNode {
       )}
       notice={(
         <>
+          {liveFireworks ? <p className={styles['advancedHint']}>{t('fetchLiveModels')}</p> : null}
           {props.listFailure === undefined ? null : <p className={styles['error']}>{props.listFailure}</p>}
           {failure === undefined ? null : <p className={styles['error']}>{failure}</p>}
         </>
@@ -475,7 +487,7 @@ export function ModelListEditor(props: ModelListEditorProps): ReactNode {
         onClose={closePicker}
         title={t('fetchTitle')}
         closeLabel={t('close')}
-        description={t('fetchDescription')}
+        description={t(liveFireworks ? 'fetchLiveDescription' : 'fetchDescription')}
         className={styles['fetchDialog'] as string}
         footer={(
           <>

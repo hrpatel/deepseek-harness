@@ -86,7 +86,9 @@ describe('catalog-route model discovery', () => {
     const server = await listingServer({ body: JSON.stringify({ data: [{ id: 'from-the-endpoint' }] }) })
     const ctx = await harness()
 
-    const models = await ctx.llm.discoverModels('llm-pi-ai', { provider: 'deepseek', baseURL: server.url })
+    const models = await ctx.llm.discoverModels('llm-pi-ai', {
+      provider: 'deepseek', baseURL: server.url, source: 'catalog',
+    })
 
     // pi-ai's own registry is the authority for its own providers, and it
     // carries what a listing endpoint would not disclose.
@@ -111,6 +113,208 @@ describe('catalog-route model discovery', () => {
     // The seam refuses a request naming neither, so the module's own guard for
     // that shape is only reachable by calling it directly.
     await expect(discoverModels({})).rejects.toThrow(/set a baseURL/)
+  })
+})
+
+describe('Fireworks live model discovery', () => {
+  it('reads the authenticated public catalog and preserves known mixed-protocol metadata', async () => {
+    const requests: { url: string; init?: RequestInit }[] = []
+    vi.stubGlobal('fetch', async (url: string | URL, init?: RequestInit) => {
+      requests.push({ url: String(url), ...init === undefined ? {} : { init } })
+      if (String(url).includes('/routers')) {
+        return new Response(JSON.stringify({
+          routers: [{
+            name: 'accounts/fireworks/routers/live-only-fast',
+            model: 'accounts/fireworks/models/live-only',
+            public: true,
+            state: 'READY',
+          }],
+        }))
+      }
+      return new Response(JSON.stringify({
+        models: [
+          {
+            name: 'accounts/fireworks/models/deepseek-v4p1-flash',
+            displayName: 'Live DeepSeek',
+            contextLength: 1,
+            supportsImageInput: false,
+          },
+          {
+            name: 'accounts/fireworks/models/live-only',
+            displayName: 'Live only',
+            contextLength: 123_456,
+            supportsImageInput: true,
+            serverlessModes: [{ usageIdentifier: 'accounts/fireworks/routers/live-only-fast' }],
+          },
+          {
+            name: 'accounts/fireworks/models/qwen3-embedding-8b',
+            kind: 'EMBEDDING_MODEL',
+            conversationConfig: { style: 'jinja' },
+          },
+        ],
+        nextPageToken: '',
+      }))
+    })
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    process.env['FIREWORKS_DISCOVERY_TEST_KEY'] = 'stored-fireworks-key'
+    touchedEnv.push('FIREWORKS_DISCOVERY_TEST_KEY')
+    await ctx.plugin(LlmPiAi, {
+      providers: { fireworks: { apiKeyEnv: 'FIREWORKS_DISCOVERY_TEST_KEY' } },
+    })
+
+    const models = await ctx.llm.discoverModels('llm-pi-ai', { provider: 'fireworks', source: 'endpoint' })
+
+    expect(requests).toHaveLength(2)
+    expect(requests[0]?.url).toBe('https://api.fireworks.ai/v1/accounts/fireworks/models'
+      + '?filter=supports_serverless%3Dtrue&pageSize=200')
+    expect(requests[1]?.url).toBe('https://api.fireworks.ai/v1/accounts/fireworks/routers?pageSize=200')
+    expect(requests.map(request => new Headers(request.init?.headers).get('authorization')))
+      .toEqual(['Bearer stored-fireworks-key', 'Bearer stored-fireworks-key'])
+    expect(models.find(model => model.id === 'accounts/fireworks/models/deepseek-v4p1-flash')).toMatchObject({
+      api: 'anthropic-messages',
+      contextWindow: 1_048_576,
+      maxTokens: 384_000,
+      inputModalities: ['text', 'image'],
+      baseURL: 'https://api.fireworks.ai/inference',
+    })
+    expect(models.find(model => model.id === 'accounts/fireworks/models/live-only')).toEqual({
+      id: 'accounts/fireworks/models/live-only',
+      name: 'Live only',
+      contextWindow: 123_456,
+      inputModalities: ['text', 'image'],
+      api: 'openai-completions',
+      baseURL: 'https://api.fireworks.ai/inference/v1',
+    })
+    expect(models.find(model => model.id === 'accounts/fireworks/routers/live-only-fast')).toMatchObject({
+      api: 'openai-completions',
+      contextWindow: 123_456,
+      baseURL: 'https://api.fireworks.ai/inference/v1',
+    })
+    expect(models.some(model => model.id === 'accounts/fireworks/models/qwen3-embedding-8b')).toBe(false)
+  })
+
+  it('uses a typed replacement key without resolving the stored credential', async () => {
+    const resolveApiKey = vi.fn(() => Promise.reject(new Error('stored credential must not be read')))
+    vi.stubGlobal('fetch', async (_url: string | URL, init?: RequestInit) => {
+      expect(new Headers(init?.headers).get('authorization')).toBe('Bearer typed-fireworks-key')
+      expect(new Headers(init?.headers).has('x-api-key')).toBe(false)
+      if (String(_url).includes('/routers')) return new Response('{"routers":[]}')
+      return new Response('{"models":[]}')
+    })
+
+    await discoverModels(
+      { provider: 'fireworks', source: 'endpoint', api: 'anthropic-messages', apiKey: 'typed-fireworks-key' },
+      () => ({ headers: undefined, resolveApiKey }),
+    )
+
+    expect(resolveApiKey).not.toHaveBeenCalled()
+  })
+
+  it('includes router-only candidates from the public router catalog', async () => {
+    const urls: string[] = []
+    vi.stubGlobal('fetch', async (url: string | URL) => {
+      urls.push(String(url))
+      if (String(url).includes('/routers')) {
+        return new Response(JSON.stringify({
+          routers: [{
+            name: 'accounts/fireworks/routers/router-only',
+            displayName: 'Router only',
+            model: 'accounts/fireworks/models/kimi-k3p1-pro',
+            public: true,
+            state: 'READY',
+          }, {
+            name: 'accounts/fireworks/routers/private-router',
+            public: false,
+            state: 'READY',
+          }, {
+            name: 'accounts/fireworks/routers/updating-router',
+            public: true,
+            state: 'UPDATING',
+          }],
+        }))
+      }
+      return new Response(JSON.stringify({
+        models: [{
+          name: 'accounts/fireworks/models/parent',
+          serverlessModes: [
+            { usageIdentifier: 'accounts/fireworks/routers/private-router' },
+            { usageIdentifier: 'accounts/fireworks/routers/updating-router' },
+          ],
+        }],
+      }))
+    })
+
+    const models = await discoverModels({ provider: 'fireworks', source: 'endpoint', apiKey: 'typed-key' })
+
+    expect(models.find(model => model.id === 'accounts/fireworks/routers/router-only')).toMatchObject({
+      name: 'Router only',
+      api: 'openai-completions',
+      contextWindow: 1_048_576,
+      inputModalities: ['text', 'image'],
+      baseURL: 'https://api.fireworks.ai/inference/v1',
+    })
+    expect(urls).toEqual([
+      'https://api.fireworks.ai/v1/accounts/fireworks/models?filter=supports_serverless%3Dtrue&pageSize=200',
+      'https://api.fireworks.ai/v1/accounts/fireworks/routers?pageSize=200',
+    ])
+    expect(models.map(model => model.id).sort()).toEqual([
+      'accounts/fireworks/models/parent',
+      'accounts/fireworks/routers/router-only',
+    ])
+  })
+
+  it('follows continuation tokens in both live catalogs', async () => {
+    const urls: string[] = []
+    vi.stubGlobal('fetch', async (url: string | URL) => {
+      const current = new URL(String(url))
+      urls.push(current.toString())
+      const routers = current.pathname.endsWith('/routers')
+      const pageToken = current.searchParams.get('pageToken')
+      if (routers) {
+        return new Response(JSON.stringify(pageToken === null
+          ? {
+            routers: [{ name: 'accounts/fireworks/routers/router-page-1', public: true, state: 'READY' }],
+            nextPageToken: 'router next',
+          }
+          : { routers: [{ name: 'accounts/fireworks/routers/router-page-2', public: true, state: 'READY' }] }))
+      }
+      return new Response(JSON.stringify(pageToken === null
+        ? { models: [{ name: 'accounts/fireworks/models/model-page-1' }], nextPageToken: 'model next' }
+        : { models: [{ name: 'accounts/fireworks/models/model-page-2' }] }))
+    })
+
+    const models = await discoverModels({ provider: 'fireworks', source: 'endpoint', apiKey: 'typed-key' })
+
+    expect(models.map(model => model.id)).toEqual([
+      'accounts/fireworks/models/model-page-1',
+      'accounts/fireworks/models/model-page-2',
+      'accounts/fireworks/routers/router-page-1',
+      'accounts/fireworks/routers/router-page-2',
+    ])
+    expect(urls).toEqual([
+      'https://api.fireworks.ai/v1/accounts/fireworks/models?filter=supports_serverless%3Dtrue&pageSize=200',
+      'https://api.fireworks.ai/v1/accounts/fireworks/models?filter=supports_serverless%3Dtrue&pageSize=200&pageToken=model%20next',
+      'https://api.fireworks.ai/v1/accounts/fireworks/routers?pageSize=200',
+      'https://api.fireworks.ai/v1/accounts/fireworks/routers?pageSize=200&pageToken=router%20next',
+    ])
+  })
+
+  it('retains installed routers when only their live catalog is forbidden', async () => {
+    vi.stubGlobal('fetch', async (url: string | URL) => {
+      if (String(url).includes('/routers')) return new Response('{}', { status: 403 })
+      return new Response(JSON.stringify({ models: [{ name: 'accounts/fireworks/models/live-only' }] }))
+    })
+
+    const models = await discoverModels({ provider: 'fireworks', source: 'endpoint', apiKey: 'typed-key' })
+
+    expect(models.some(model => model.id === 'accounts/fireworks/models/live-only')).toBe(true)
+    expect(models.find(model => model.id === 'accounts/fireworks/routers/kimi-k3p1-pro-us')).toMatchObject({
+      api: 'openai-completions',
+      contextWindow: 1_048_576,
+      inputModalities: ['text', 'image'],
+    })
+    expect(models.some(model => model.id === 'accounts/fireworks/models/kimi-k3p1-pro')).toBe(false)
   })
 })
 

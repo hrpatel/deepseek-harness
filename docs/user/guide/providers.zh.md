@@ -36,7 +36,7 @@ Provider ID 是永久的，因为请求、已保存会话、模型默认值和�
 
 在**模型**一节中选择**获取可用模型**，即可询问端点它提供哪些模型。请求使用表单当前的 API 地址、协议和密钥，已保存的提供商则用已存储的密钥；响应会打开一个可搜索的选择框，列表中已有的模型默认勾选，搜索后勾选要添加的模型、取消勾选要移除的模型，再点**更新列表**。端点未列出的已配置模型保持不变。保存或创建提供商之前不会存储任何内容。
 
-探测读取的是常见网关公开的列表格式，但并非每个端点都用这些格式作答，所以它只是便利手段而非保证：探测失败或列表为空时，手动添加模型 ID 即可，效果完全一样。内置提供商一律由已安装目录作答，即使其 API 地址指向网关也是如此，要查看网关实际提供的模型，请通过自定义提供商探测。
+探测读取的是常见网关公开的列表格式，但并非每个端点都用这些格式作答，所以它只是便利手段而非保证：探测失败或列表为空时，手动添加模型 ID 即可，效果完全一样。打开内置提供方时只读取已安装目录，不发网络请求。获取 Fireworks 模型时则会对其公开模型与路由器实时目录发起带认证的分页请求，包括所有可调用的聊天模型与所有 READY 状态的公开路由器。如果你的凭据无法枚举路由器，已安装的路由器候选仍会保留。其他内置提供方仍使用已安装目录；要查看网关实际提供的模型，请通过自定义提供方探测。
 
 ## 选择模型
 
@@ -239,8 +239,8 @@ DeepSeek 将省略的 `inputModalities` 视为纯文本，并拒绝空列表。�
 
 - **`MISSING_CREDENTIAL`**：通过模型页存储提供商密钥，或提供被引用的环境变量。
 - **`UNKNOWN_MODEL`**：选择已配置的模型，或向自定义提供商添加缺失的模型。
-- **内置提供商无法提供手动添加的模型**：内置目录没有收录该模型，而该提供商的模型使用不止一种 API 协议，dsh 无法判断新模型使用哪一种。请改用**自定义模型 API**添加该模型，填写该提供商的 API 地址和该模型端点使用的协议。
-- **获取可用模型返回 401**：检查密钥。模型发现按提供商的 API 协议请求对应的列表端点：两种 OpenAI 协议用 Bearer 密钥请求 `GET {baseURL}/models`，Anthropic Messages 用 `x-api-key` 请求 `GET /v1/models`，Gemini API 用 `x-goog-api-key` 请求 `GET {baseURL}/models`。对于不提供列表端点的服务，请手动输入模型。
+- **内置提供商无法提供手动添加的模型**：内置目录没有收录该模型，而该提供商的模型使用不止一种 API 协议。请在 `cordis.patch.yml` 中设置该模型条目的 `api`，或采纳携带协议与模型专属端点信息的 Fireworks 发现候选。路由级 `api` 会覆盖所有模型，不能用于混合协议。对其他提供方，仍可改用**自定义模型 API**添加该模型。
+- **获取可用模型返回 401**：检查密钥。Fireworks 使用 Bearer 认证请求 `GET https://api.fireworks.ai/v1/accounts/fireworks/models`。其他端点发现按提供方的 API 协议请求对应列表端点：两种 OpenAI 协议用 Bearer 密钥请求 `GET {baseURL}/models`，Anthropic Messages 用 `x-api-key` 请求 `GET /v1/models`，Gemini API 用 `x-goog-api-key` 请求 `GET {baseURL}/models`。对于不提供列表端点的服务，请手动输入模型。
 - **获取可用模型提示既没有 `data` 数组也没有 `models` 对象**：端点返回的列表格式不在探测的读取范围内。请手动输入模型。
 - **密钥与地址都正确，网关却拒绝每一个请求**：它的请求形状与 OpenAI 不同。先在 `openai-completions` 路由上设 `compat.maxTokensField: max_tokens`，在 Responses 路由上设 `compat.supportsDeveloperRole: false`。
 - **只有推理模型失败**：在 Responses 路由上，pi-ai 把它们的系统提示词以 `developer` 角色发出，而网关拒绝该角色；设 `compat.supportsDeveloperRole: false`。`api.openai.com` 以外的 `openai-completions` 路由发送 `system`；网关要求 `developer` 时设 `compat.supportsDeveloperRole: true`。

@@ -2,11 +2,10 @@
  * Answering "which models can this provider serve?" for the configuration
  * surface's "fetch available models" action.
  *
- * A route the installed pi-ai catalog ships is answered **from that catalog**,
- * with no network call at all: pi-ai's registry is the authoritative list for
- * its own providers, and it carries the capacities a listing endpoint would
- * not disclose. Only a route the catalog does not describe — a gateway, a
- * self-hosted server — is interrogated over the wire.
+ * Catalog mode answers an installed pi-ai route without network access.
+ * Endpoint mode interrogates the endpoint instead; Fireworks uses its public
+ * serverless management catalog there and merges known ids with the installed
+ * metadata. A route the catalog does not describe always uses its endpoint.
  *
  * Neither path is a catalog refresh. Nothing here is stored: the request
  * carries a draft the user is still editing, and the reply is candidate
@@ -27,7 +26,9 @@ import { normalizeApiKey } from '@deepseek-ai/dsh-credentials'
 import { INVALID_CREDENTIAL_CODE, LlmError } from '@deepseek-ai/dsh-llm'
 import type { LlmDiscoveredModel, LlmModelDiscoveryOperation } from '@deepseek-ai/dsh-llm'
 import { attributionHeaders } from '@deepseek-ai/dsh-llm'
-import { catalogModels } from './catalog.ts'
+import type { Api, Model } from '@earendil-works/pi-ai'
+import { catalogModels, catalogProvider } from './catalog.ts'
+import type { PiAiModality } from './catalog.ts'
 
 /**
  * Protocols whose model listing this module can read. OpenAI protocols use
@@ -57,6 +58,16 @@ const ANTHROPIC_MODEL_LIMIT = 1000
 /** Largest model-list page accepted by the Gemini API; discovery reads one page and does not follow `nextPageToken`. */
 const GEMINI_MODEL_LIMIT = 1000
 
+/** Fireworks' public serverless model catalog, whose management API is separate from its inference base URL. */
+const FIREWORKS_MODEL_LISTING_URL = 'https://api.fireworks.ai/v1/accounts/fireworks/models'
+  + '?filter=supports_serverless%3Dtrue&pageSize=200'
+
+/** Fireworks' public router catalog. Readiness and public access are enforced on each returned entry. */
+const FIREWORKS_ROUTER_LISTING_URL = 'https://api.fireworks.ai/v1/accounts/fireworks/routers?pageSize=200'
+
+/** Fireworks' documented OpenAI Chat Completions base URL; the provider's catalog default serves Anthropic Messages. */
+const FIREWORKS_OPENAI_BASE_URL = 'https://api.fireworks.ai/inference/v1'
+
 /**
  * Endpoint replies larger than this are refused. The endpoint is whatever URL
  * the user typed, so the ceiling holds on the bytes actually read rather than
@@ -65,6 +76,13 @@ const GEMINI_MODEL_LIMIT = 1000
  * is not parseable, so overflow rejects instead of truncating.
  */
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+
+/** A non-2xx listing response with its status retained for optional catalog handling. */
+class DiscoveryResponseError extends LlmError {
+  constructor(message: string, readonly status: number) {
+    super(message, 'DISCOVERY_FAILED')
+  }
+}
 
 /** Capacity fields nested by enriched model-directory replies. */
 interface ListingLimit {
@@ -265,7 +283,7 @@ function readGeminiListing(body: unknown): LlmDiscoveredModel[] {
     )
   }
   const models: LlmDiscoveredModel[] = []
-  for (const raw of listed as readonly unknown[]) {
+  for (const raw of listed) {
     const entry = raw as GeminiListingEntry | null
     const methods = entry?.supportedGenerationMethods
     if (Array.isArray(methods) && !methods.includes('generateContent')) continue
@@ -281,6 +299,194 @@ function readGeminiListing(body: unknown): LlmDiscoveredModel[] {
     })
   }
   return models
+}
+
+/** One entry of a Fireworks public model-listing reply. */
+interface FireworksListingEntry {
+  name?: unknown
+  kind?: unknown
+  displayName?: unknown
+  contextLength?: unknown
+  supportsImageInput?: unknown
+  serverlessModes?: unknown
+}
+
+/** One entry of a Fireworks public router-listing reply. */
+interface FireworksRouterEntry {
+  name?: unknown
+  displayName?: unknown
+  model?: unknown
+  public?: unknown
+  state?: unknown
+}
+
+/** Capacity and modality facts a router can inherit from its linked model. */
+interface FireworksFallbackMetadata {
+  contextWindow?: number
+  maxTokens?: number
+  inputModalities: readonly PiAiModality[]
+}
+
+/** Build one candidate, preferring an installed id's protocol and endpoint over a linked model's capacities. */
+function fireworksCandidate(
+  id: string,
+  name: string,
+  known: Model<Api> | undefined,
+  fallback: FireworksFallbackMetadata,
+): LlmDiscoveredModel {
+  const contextWindow = known?.contextWindow ?? fallback.contextWindow
+  const maxTokens = known?.maxTokens ?? fallback.maxTokens
+  return {
+    id,
+    name,
+    ...contextWindow === undefined ? {} : { contextWindow },
+    ...maxTokens === undefined ? {} : { maxTokens },
+    inputModalities: known?.input ?? fallback.inputModalities,
+    api: known?.api ?? 'openai-completions',
+    baseURL: known?.baseUrl ?? FIREWORKS_OPENAI_BASE_URL,
+  }
+}
+
+/** Capacity and modality facts disclosed by one Fireworks model entry. */
+function fireworksModelMetadata(entry: FireworksListingEntry): FireworksFallbackMetadata {
+  const contextWindow = capacity(entry.contextLength)
+  return {
+    ...contextWindow === undefined ? {} : { contextWindow },
+    inputModalities: entry.supportsImageInput === true ? ['text', 'image'] : ['text'],
+  }
+}
+
+/**
+ * Read Fireworks' public serverless catalog. Both a base model resource and
+ * every serverless usage identifier are callable ids; the latter includes
+ * public routers. Known ids retain the installed catalog's richer metadata,
+ * while new ids use Fireworks' documented OpenAI Chat Completions endpoint.
+ */
+function readFireworksModels(
+  listed: readonly unknown[],
+  installed: ReadonlyMap<string, Model<Api>>,
+  discovered: Map<string, LlmDiscoveredModel>,
+): Map<string, FireworksListingEntry> {
+  const routerParents = new Map<string, FireworksListingEntry>()
+  for (const raw of listed) {
+    const entry = raw as FireworksListingEntry | null
+    // The public catalog mixes chat models with embedding and reranking
+    // endpoints. Both of the latter use EMBEDDING_MODEL and cannot serve a
+    // Harness conversation, regardless of their other conversation fields.
+    if (entry?.kind === 'EMBEDDING_MODEL') continue
+    const name = label(entry?.name)
+    if (name === undefined) continue
+    const ids = new Set([name])
+    if (Array.isArray(entry?.serverlessModes)) {
+      for (const rawMode of entry.serverlessModes as readonly unknown[]) {
+        const mode = rawMode as { usageIdentifier?: unknown } | null
+        const id = label(mode?.usageIdentifier)
+        if (id !== undefined) {
+          routerParents.set(id, entry)
+          // A router reference supplies metadata only. The router catalog's
+          // public/READY check, or the installed-router fallback, decides
+          // whether that router becomes a candidate.
+          if (!id.startsWith('accounts/fireworks/routers/')) ids.add(id)
+        }
+      }
+    }
+    for (const id of ids) {
+      const known = installed.get(id)
+      discovered.set(id, fireworksCandidate(
+        id,
+        label(entry?.displayName) ?? known?.name ?? id,
+        known,
+        fireworksModelMetadata(entry),
+      ))
+    }
+  }
+  return routerParents
+}
+
+/** Add ready public routers, joining metadata through a single-region model or a serverless usage identifier. */
+function readFireworksRouters(
+  listed: readonly unknown[],
+  installed: ReadonlyMap<string, Model<Api>>,
+  models: ReadonlyMap<string, FireworksListingEntry>,
+  routerParents: ReadonlyMap<string, FireworksListingEntry>,
+  discovered: Map<string, LlmDiscoveredModel>,
+): void {
+  for (const raw of listed) {
+    const entry = raw as FireworksRouterEntry | null
+    if (entry?.public !== true || entry.state !== 'READY') continue
+    const id = label(entry.name)
+    if (id === undefined) continue
+    const parentName = label(entry.model)
+    const parent = parentName === undefined ? routerParents.get(id) : models.get(parentName)
+    const fallback: FireworksFallbackMetadata = parent === undefined
+      ? { inputModalities: ['text'] as const }
+      : fireworksModelMetadata(parent)
+    const installedParent = parentName === undefined ? undefined : installed.get(parentName)
+    if (installedParent !== undefined) {
+      fallback.contextWindow = installedParent.contextWindow
+      fallback.maxTokens = installedParent.maxTokens
+      fallback.inputModalities = [...installedParent.input]
+    }
+    const known = installed.get(id)
+    discovered.set(id, fireworksCandidate(id, label(entry.displayName) ?? known?.name ?? id, known, fallback))
+  }
+}
+
+/** Read every page of one Fireworks management collection, rejecting a repeated continuation token. */
+async function readFireworksPages(
+  fetchJson: (url: string) => Promise<unknown>,
+  url: string,
+  collection: 'models' | 'routers',
+): Promise<readonly unknown[]> {
+  const entries: unknown[] = []
+  const seenTokens = new Set<string>()
+  let pageToken: string | undefined
+  for (;;) {
+    const pageUrl = pageToken === undefined ? url : `${url}&pageToken=${encodeURIComponent(pageToken)}`
+    const body = await fetchJson(pageUrl)
+    const listed = (body as Record<string, unknown> | null)?.[collection]
+    if (!Array.isArray(listed)) {
+      throw new LlmError(
+        `Fireworks' listing has no "${collection}" array; enter this provider's models by hand`,
+        'DISCOVERY_FAILED',
+      )
+    }
+    entries.push(...listed as readonly unknown[])
+    pageToken = label((body as { nextPageToken?: unknown } | null)?.nextPageToken)
+    if (pageToken === undefined) return entries
+    if (seenTokens.has(pageToken)) {
+      throw new LlmError(`Fireworks' ${collection} listing repeated its nextPageToken`, 'DISCOVERY_FAILED')
+    }
+    seenTokens.add(pageToken)
+  }
+}
+
+/** Read the complete Fireworks chat-model and public-router catalogs. */
+async function readFireworksCatalog(fetchJson: (url: string) => Promise<unknown>): Promise<LlmDiscoveredModel[]> {
+  const installed = catalogModels('fireworks')
+  const discovered = new Map<string, LlmDiscoveredModel>()
+  const listedModels = await readFireworksPages(fetchJson, FIREWORKS_MODEL_LISTING_URL, 'models')
+  const routerParents = readFireworksModels(listedModels, installed, discovered)
+  const models = new Map<string, FireworksListingEntry>()
+  for (const raw of listedModels) {
+    const entry = raw as FireworksListingEntry | null
+    const id = label(entry?.name)
+    if (id !== undefined) models.set(id, entry)
+  }
+  try {
+    const listedRouters = await readFireworksPages(fetchJson, FIREWORKS_ROUTER_LISTING_URL, 'routers')
+    readFireworksRouters(listedRouters, installed, models, routerParents, discovered)
+  } catch (error: unknown) {
+    // Public models are listable with credentials that cannot enumerate the
+    // router collection. That supplemental read must not discard the installed
+    // routers or the live models that already succeeded.
+    if (!(error instanceof DiscoveryResponseError) || error.status !== 403) throw error
+    for (const model of installed.values()) {
+      if (!model.id.startsWith('accounts/fireworks/routers/') || discovered.has(model.id)) continue
+      discovered.set(model.id, fireworksCandidate(model.id, model.name, model, { inputModalities: [] }))
+    }
+  }
+  return [...discovered.values()]
 }
 
 /**
@@ -326,7 +532,7 @@ export async function discoverModels(
 ): Promise<readonly LlmDiscoveredModel[]> {
   // A catalog route already has its answer, and a better one: the installed
   // entries carry context windows and output caps no listing endpoint reports.
-  if (request.provider !== undefined) {
+  if (request.provider !== undefined && request.source !== 'endpoint') {
     const installed = catalogModels(request.provider)
     if (installed.size > 0) {
       return [...installed.values()].map(model => ({
@@ -335,10 +541,13 @@ export async function discoverModels(
         contextWindow: model.contextWindow,
         maxTokens: model.maxTokens,
         inputModalities: [...model.input],
+        api: model.api,
+        baseURL: model.baseUrl,
       }))
     }
   }
-  if (request.baseURL === undefined || request.baseURL.length === 0) {
+  const baseURL = request.baseURL ?? catalogProvider(request.provider ?? '')?.baseUrl
+  if (baseURL === undefined || baseURL.length === 0) {
     throw new LlmError(
       `pi-ai ships no catalog for provider "${request.provider ?? ''}", so its models can only come from its`
       + " endpoint; set a baseURL, or enter this provider's models by hand",
@@ -351,14 +560,18 @@ export async function discoverModels(
   // the action from the case it exists for. The cost is a misdirected message
   // when the endpoint speaks something else (an Anthropic gateway answers 401,
   // which reads as a credential problem), and hand-entry remains the way out.
-  const api = request.api ?? 'openai-completions'
+  const liveFireworks = request.provider === 'fireworks' && request.source === 'endpoint'
+    && baseURL === catalogProvider('fireworks')?.baseUrl
+  // The management catalog always uses bearer auth, independently of the
+  // inference protocol a route or an individual model uses.
+  const api = liveFireworks ? 'openai-completions' : request.api ?? 'openai-completions'
   if (!LISTABLE_PROTOCOLS.has(api)) {
     throw new LlmError(
       `pi-ai protocol "${api}" has no model listing this build can read; enter this provider's models by hand`,
       'DISCOVERY_UNSUPPORTED',
     )
   }
-  const url = listingUrl(request.baseURL, api)
+  const url = liveFireworks ? FIREWORKS_MODEL_LISTING_URL : listingUrl(baseURL, api)
   // A key typed into the form wins: it may replace the stored key that is
   // failing. The stored profile is asked past the catalog and protocol checks,
   // and its credential resolver remains lazy so a typed key cannot fail over a
@@ -367,53 +580,53 @@ export async function discoverModels(
   const stored = storedProfile?.()
   const supplied = request.apiKey ?? await stored?.resolveApiKey()
   const apiKey = supplied === undefined ? undefined : usableProbeKey(supplied)
-  let response: Response
-  try {
-    const headers = new Headers(stored?.headers === undefined ? undefined : Object.entries(stored.headers))
-    headers.set('accept', 'application/json')
-    if (api === 'anthropic-messages') {
-      headers.set('anthropic-version', ANTHROPIC_VERSION)
-      if (apiKey !== undefined) headers.set('x-api-key', apiKey)
-    } else if (api === 'google-generative-ai') {
-      if (apiKey !== undefined) headers.set('x-goog-api-key', apiKey)
-    } else if (apiKey !== undefined) {
-      headers.set('authorization', `Bearer ${apiKey}`)
+  const fetchJson = async (listing: string): Promise<unknown> => {
+    let response: Response
+    try {
+      const headers = new Headers(stored?.headers === undefined ? undefined : Object.entries(stored.headers))
+      headers.set('accept', 'application/json')
+      if (api === 'anthropic-messages') {
+        headers.set('anthropic-version', ANTHROPIC_VERSION)
+        if (apiKey !== undefined) headers.set('x-api-key', apiKey)
+      } else if (api === 'google-generative-ai') {
+        if (apiKey !== undefined) headers.set('x-goog-api-key', apiKey)
+      } else if (apiKey !== undefined) {
+        headers.set('authorization', `Bearer ${apiKey}`)
+      }
+      for (const [name, value] of Object.entries(attributionHeaders())) headers.set(name, value)
+      response = await fetch(listing, {
+        method: 'GET',
+        headers,
+        ...request.signal === undefined ? {} : { signal: request.signal },
+      })
+    } catch (error: unknown) {
+      if (request.signal?.aborted) {
+        throw new LlmError('model discovery aborted by caller', 'ABORTED', { cause: error })
+      }
+      throw new LlmError(`could not reach ${listing}`, 'DISCOVERY_FAILED', { cause: error })
     }
-    for (const [name, value] of Object.entries(attributionHeaders())) headers.set(name, value)
-    response = await fetch(url, {
-      method: 'GET',
-      headers,
-      ...request.signal === undefined ? {} : { signal: request.signal },
-    })
-  } catch (error: unknown) {
-    if (request.signal?.aborted) {
-      throw new LlmError('model discovery aborted by caller', 'ABORTED', { cause: error })
+    if (!response.ok) {
+      throw new DiscoveryResponseError(
+        `${listing} answered ${response.status}${response.status === 401 || response.status === 403 ? '; check the API key' : ''}`,
+        response.status,
+      )
     }
-    throw new LlmError(`could not reach ${url}`, 'DISCOVERY_FAILED', { cause: error })
-  }
-  if (!response.ok) {
-    throw new LlmError(
-      `${url} answered ${response.status}${response.status === 401 || response.status === 403 ? '; check the API key' : ''}`,
-      'DISCOVERY_FAILED',
-    )
-  }
-  let text: string
-  try {
-    text = await readBounded(response, url)
-  } catch (error: unknown) {
-    // Cancellation during the body read rejects with the abort reason, which
-    // may be any value; the caller gets the same coded failure it would have
-    // for a cancellation before the request went out.
-    if (request.signal?.aborted) {
-      throw new LlmError('model discovery aborted by caller', 'ABORTED', { cause: error })
+    let text: string
+    try {
+      text = await readBounded(response, listing)
+    } catch (error: unknown) {
+      if (request.signal?.aborted) {
+        throw new LlmError('model discovery aborted by caller', 'ABORTED', { cause: error })
+      }
+      throw error
     }
-    throw error
+    try {
+      return JSON.parse(text) as unknown
+    } catch (error: unknown) {
+      throw new LlmError(`${listing} did not answer with JSON`, 'DISCOVERY_FAILED', { cause: error })
+    }
   }
-  let body: unknown
-  try {
-    body = JSON.parse(text)
-  } catch (error: unknown) {
-    throw new LlmError(`${url} did not answer with JSON`, 'DISCOVERY_FAILED', { cause: error })
-  }
+  if (liveFireworks) return readFireworksCatalog(fetchJson)
+  const body = await fetchJson(url)
   return api === 'google-generative-ai' ? readGeminiListing(body) : readListing(body)
 }

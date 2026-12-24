@@ -771,6 +771,49 @@ describe('per-model reasoning efforts', () => {
   })
 })
 
+describe('per-model protocols', () => {
+  it('adopts a live-only Fireworks model beside an installed Anthropic-protocol model', () => {
+    const profile: LlmPiAi.Options['providers'] = {
+      fireworks: {
+        apiKeyEnv: KEY_ENV,
+        models: [
+          { id: 'accounts/fireworks/models/deepseek-v4p1-flash', api: 'anthropic-messages' },
+          {
+            id: 'accounts/fireworks/models/deepseek-v4p1-flash-1214',
+            api: 'openai-completions',
+            baseURL: 'https://api.fireworks.ai/inference/v1',
+          },
+        ],
+      },
+    }
+    const resolved = resolveProfiles(profile)
+    const models = resolved.get('fireworks')?.piProvider?.getModels() ?? []
+
+    expect(models.find(model => model.id === 'accounts/fireworks/models/deepseek-v4p1-flash')).toMatchObject({
+      api: 'anthropic-messages',
+      reasoning: true,
+      input: ['text', 'image'],
+    })
+    expect(models.find(model => model.id === 'accounts/fireworks/models/deepseek-v4p1-flash-1214')).toMatchObject({
+      api: 'openai-completions',
+      provider: 'fireworks',
+      baseUrl: 'https://api.fireworks.ai/inference/v1',
+      input: ['text'],
+    })
+  })
+
+  it('keeps a route-level protocol override above per-model metadata', () => {
+    const resolved = resolveProfiles({
+      fireworks: {
+        api: 'openai-completions',
+        models: [{ id: 'accounts/fireworks/models/deepseek-v4p1-flash', api: 'anthropic-messages' }],
+      },
+    })
+
+    expect(resolved.get('fireworks')?.piProvider?.getModels()[0]?.api).toBe('openai-completions')
+  })
+})
+
 describe('modelOverrides', () => {
   const deepseekModel = (): Model<Api> => {
     const [model] = getBuiltinModels('deepseek')

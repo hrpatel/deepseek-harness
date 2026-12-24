@@ -300,12 +300,17 @@ export interface LlmNativeAuth {
  */
 export interface LlmModelDiscoveryRequest {
   /**
-   * Route the draft is editing, when it edits an existing one. A route whose
-   * adapter already knows its models answers from that knowledge instead of
-   * asking the endpoint — the adapter's own registry is the better answer, and
-   * it costs no network call.
+   * Route the draft is editing, when it edits an existing one. Catalog mode
+   * lets the adapter answer from its installed knowledge; endpoint mode asks
+   * the provider instead.
    */
   provider?: string
+  /**
+   * Whether an installed provider catalog may answer without network access,
+   * or the endpoint must be interrogated. Omission preserves catalog-first
+   * discovery; a route without an installed catalog still uses its endpoint.
+   */
+  source?: 'catalog' | 'endpoint'
   /**
    * Endpoint to interrogate. Optional because a route the adapter already
    * describes needs none; a route it does not must supply one.
@@ -349,6 +354,10 @@ export interface LlmDiscoveredModel {
   maxTokens?: number
   /** Accepted input types when disclosed by the catalog or endpoint; absent means unknown. */
   inputModalities?: readonly ModelModality[]
+  /** Wire protocol the adapter should use for this model, when its provider needs one. */
+  api?: string
+  /** Model-specific endpoint when it differs from the route's default. */
+  baseURL?: string
 }
 
 /**

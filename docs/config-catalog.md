@@ -3079,6 +3079,10 @@ export interface PiAiProviderProfile {
 export interface PiAiModelProfile {
   /** Model id sent to the provider and accepted by {@link GenerateOptions.model}. */
   id: string
+  /** Wire protocol for this model; absent inherits the route override, installed model, or shared catalog protocol. */
+  api?: string
+  /** Endpoint for this model; absent inherits the route override, installed model, or catalog provider endpoint. */
+  baseURL?: string
   /** Display name for selectors; defaults to the catalog name, then the id. */
   name?: string
   /** Maximum combined request and response context in tokens. */

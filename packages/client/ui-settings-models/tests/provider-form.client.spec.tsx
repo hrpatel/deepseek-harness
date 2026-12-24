@@ -35,6 +35,8 @@ const PiAiConfig = Schema.object({
     baseURL: Schema.string(),
     models: Schema.array(Schema.object({
       id: Schema.string().required(),
+      api: Schema.union(PROTOCOLS),
+      baseURL: Schema.string(),
       name: Schema.string(),
       contextWindow: Schema.number(),
       maxTokens: Schema.number(),
@@ -129,6 +131,7 @@ function scriptedFace(options: {
           settingsNs: 'llm-pi-ai',
           settingsPath: ['providers', provider],
           declared: options.declaredRoutes?.includes(provider) ?? false,
+          ...provider === 'fireworks' ? { defaultBaseURL: 'https://api.fireworks.ai/inference' } : {},
         })),
       ))),
       discoverModels: discover,
@@ -882,6 +885,60 @@ describe('endpoint interrogation', () => {
     ])
   })
 
+  it('fetches Fireworks live and adopts mixed protocols only into the draft until Apply', async () => {
+    const candidates = [
+      { id: 'accounts/fireworks/models/deepseek-v4p1-flash', api: 'anthropic-messages', inputModalities: ['text', 'image'] },
+      {
+        id: 'accounts/fireworks/routers/live-only', api: 'openai-completions', contextWindow: 123_456,
+        baseURL: 'https://api.fireworks.ai/inference/v1',
+      },
+    ]
+    const discover = vi.fn(() => Promise.resolve(ok(candidates)))
+    const { mutate } = await mountSection({ discover, providers: { fireworks: {} } })
+    openEditor('fireworks')
+
+    expect(discover).toHaveBeenCalledTimes(1)
+    expect(lastProbe(discover)).toEqual({ settingsNs: 'llm-pi-ai', provider: 'fireworks' })
+    expect(mutate).not.toHaveBeenCalled()
+    expect(buttonNamed(en.fetchModels).title).toBe(en.fetchLiveModels)
+    expect(screen.getByText(en.fetchLiveModels)).toBeTruthy()
+    fireEvent.click(screen.getByText(en.fetchModels))
+    const dialog = await screen.findByRole('dialog', { name: en.fetchTitle })
+
+    expect(lastProbe(discover)).toEqual({ settingsNs: 'llm-pi-ai', provider: 'fireworks', source: 'endpoint' })
+    expect(dialog.textContent).toContain(en.fetchLiveDescription)
+    fireEvent.click(screen.getByText(en.fetchAdopt))
+    expect(mutate).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByText(en.apply))
+
+    await waitFor(() => { expect(mutate).toHaveBeenCalledTimes(1) })
+    expect(firstMutate(mutate).ops[0]?.value).toEqual([
+      { id: 'accounts/fireworks/models/deepseek-v4p1-flash', input: ['text', 'image'], api: 'anthropic-messages' },
+      {
+        id: 'accounts/fireworks/routers/live-only', contextWindow: 123_456, api: 'openai-completions',
+        baseURL: 'https://api.fireworks.ai/inference/v1',
+      },
+    ])
+  })
+
+  it('does not describe an overridden Fireworks gateway as the live public catalog', async () => {
+    const discover = vi.fn(() => Promise.resolve(ok([{ id: 'from-proxy' }])))
+    await mountSection({ discover, providers: { fireworks: {} } })
+    openEditor('fireworks')
+    fireEvent.change(screen.getByLabelText(en.baseUrl), { target: { value: 'https://proxy.example/v1' } })
+
+    expect(buttonNamed(en.fetchModels).title).toBe('')
+    expect(screen.queryByText(en.fetchLiveModels)).toBeNull()
+    fireEvent.click(screen.getByText(en.fetchModels))
+    const dialog = await screen.findByRole('dialog', { name: en.fetchTitle })
+
+    expect(lastProbe(discover)).toEqual({
+      settingsNs: 'llm-pi-ai', provider: 'fireworks', baseURL: 'https://proxy.example/v1', source: 'endpoint',
+    })
+    expect(dialog.textContent).toContain(en.fetchDescription)
+    expect(dialog.textContent).not.toContain(en.fetchLiveDescription)
+  })
+
   it('removes an unchecked configured model and keeps one the provider does not list', async () => {
     const discover = vi.fn(() => Promise.resolve(ok([{ id: 'gone' }, { id: 'stays' }, { id: 'new' }])))
     const { mutate } = await mountSection({
@@ -973,12 +1030,18 @@ describe('endpoint interrogation', () => {
     const discover = vi.fn(() => Promise.resolve(
       fail('https://proxy.example/v1/models answered 401; check the API key', 'llm/model-discovery-rejected'),
     ))
-    await mountSection({ discover })
+    const { mutate } = await mountSection({
+      discover, providers: { openai: { models: [{ id: 'configured', name: 'Still configured' }] } },
+    })
     openEditor('openai')
 
     fireEvent.click(screen.getByText(en.fetchModels))
 
     await screen.findByText(/answered 401; check the API key/)
+    expect(screen.getByLabelText<HTMLInputElement>(`${en.modelId} 1`).value).toBe('configured')
+    expect(screen.getByLabelText<HTMLInputElement>(`${en.modelName} 1`).value).toBe('Still configured')
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(mutate).not.toHaveBeenCalled()
     // The failure is a detour, not a dead end: hand-entry is still offered.
     expect(screen.getByRole('button', { name: en.addModel })).toBeTruthy()
   })

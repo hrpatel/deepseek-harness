@@ -721,6 +721,10 @@ function assertOfferedCompatFields(
 export interface PiAiModelProfile {
   /** Model id sent to the provider and accepted by {@link GenerateOptions.model}. */
   id: string
+  /** Wire protocol for this model; absent inherits the route override, installed model, or shared catalog protocol. */
+  api?: string
+  /** Endpoint for this model; absent inherits the route override, installed model, or catalog provider endpoint. */
+  baseURL?: string
   /** Display name for selectors; defaults to the catalog name, then the id. */
   name?: string
   /** Maximum combined request and response context in tokens. */
@@ -1032,7 +1036,7 @@ export function resolveRouteModels(
     if (seen.has(entry.id)) invalid(provider, `lists model "${entry.id}" more than once`)
     seen.add(entry.id)
     const base = defaults.get(entry.id)
-    const api = request.api ?? base?.api ?? routeApi
+    const api = request.api ?? entry.api ?? base?.api ?? routeApi
     if (api === undefined) {
       // A route the catalog does not ship names its own protocol. A catalog
       // route reaches here only when its shipped models disagree on one, and a
@@ -1045,7 +1049,7 @@ export function resolveRouteModels(
         + ' models use more than one API protocol, so its protocol cannot be inferred; add the model through a custom'
         + ' model API instead')
     }
-    const baseUrl = request.baseURL ?? base?.baseUrl ?? providerBaseUrl
+    const baseUrl = request.baseURL ?? entry.baseURL ?? base?.baseUrl ?? providerBaseUrl
     if (baseUrl === undefined) {
       invalid(provider, `model "${entry.id}" needs a baseURL; the installed catalog does not describe this route`)
     }

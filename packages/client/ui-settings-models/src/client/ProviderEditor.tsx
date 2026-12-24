@@ -330,6 +330,10 @@ export function ProviderEditor(props: ProviderEditorProps): ReactNode {
     ...probeBaseURL === undefined ? {} : { baseURL: probeBaseURL },
     ...probeApi === undefined ? {} : { api: probeApi },
     ...keyValue.length === 0 ? {} : { apiKey: keyValue },
+    ...props.provider === 'fireworks' ? {
+      source: 'endpoint' as const,
+      ...props.defaultBaseURL === undefined ? {} : { defaultBaseURL: props.defaultBaseURL },
+    } : {},
   }
   /**
    * The write for this card, or a failure message. Every edit travels as
